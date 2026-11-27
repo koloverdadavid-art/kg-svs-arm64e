@@ -1,0 +1,26 @@
+﻿name: build-arm64e
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64e dylib
+        run: |
+          set -e
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 \
+            -dynamiclib -fobjc-arc -fno-constant-cfstrings \
+            -Wno-nullability-completeness -Wno-deprecated-declarations \
+            -Wno-unused-function -Wno-unused-variable \
+            -framework Foundation -framework WebKit -framework UIKit -framework CoreGraphics \
+            -install_name @executable_path/KlazSVSCap.dylib \
+            -o KlazSVSCap.dylib KlazWebFP.m
+          file KlazSVSCap.dylib
+          lipo -info KlazSVSCap.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KlazSVSCap-arm64e
+          path: KlazSVSCap.dylib
