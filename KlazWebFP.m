@@ -10,47 +10,6 @@
 
 static NSString *g_js = nil;
 
-// ── WebView request capture (SFSafariViewController login) ──────────────────
-// SFSafariViewController runs in com.apple.SafariViewService, so the app's
-// NSURLSession hooks never see the login POST.  The 2e script is already
-// injected there; this handler receives fetch/XHR/form payloads from that JS.
-static id g_cap_handler = nil;
-
-@interface KGWebCapture : NSObject <WKScriptMessageHandler>
-@end
-@implementation KGWebCapture
-- (void)userContentController:(WKUserContentController *)ucc
-          didReceiveScriptMessage:(WKScriptMessage *)message {
-    @try {
-        NSString *body = [message.body isKindOfClass:[NSString class]] ? message.body : [message.body description];
-        if (!body.length) return;
-        NSURL *grp = [[NSFileManager defaultManager]
-                      containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.safari"];
-        NSString *dir = grp ? [[grp URLByAppendingPathComponent:@"klazsvc"] path] : NSTemporaryDirectory();
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                  withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *p = [dir stringByAppendingPathComponent:@"webcap.log"];
-        FILE *f = fopen(p.UTF8String, "a");
-        if (f) { fprintf(f, "%s\n", body.UTF8String ?: ""); fclose(f); }
-    } @catch (__unused id e) {}
-}
-@end
-
-static NSString *buildCaptureJS(void) {
-    return @"(function(){if(window.__kgcap_installed)return;window.__kgcap_installed=true;"
-    "function B(b){try{if(!b)return '';if(typeof b==='string')return b;"
-    "if(window.URLSearchParams&&b instanceof URLSearchParams)return b.toString();"
-    "if(window.FormData&&b instanceof FormData){var o={};b.forEach(function(v,k){o[k]=String(v).slice(0,5000);});return JSON.stringify(o);}"
-    "return String(b);}catch(e){return '';}}"
-    "function S(k,u,m,b){try{window.webkit.messageHandlers.kgcap.postMessage(JSON.stringify({k:k,u:String(u||''),m:String(m||''),b:B(b).slice(0,20000),t:Date.now()}));}catch(e){}}"
-    "try{var f=window.fetch;if(f){window.fetch=function(i,o){try{var u=(typeof i==='string')?i:((i&&i.url)||'');var m=(o&&o.method)||((i&&i.method)||'GET');var b=(o&&o.body)||'';S('fetch',u,m,b);}catch(e){}return f.apply(this,arguments);};}}catch(e){}"
-    "try{var x=XMLHttpRequest.prototype.open,s=XMLHttpRequest.prototype.send;"
-    "XMLHttpRequest.prototype.open=function(m,u){this.__kgm=m;this.__kgu=u;return x.apply(this,arguments);};"
-    "XMLHttpRequest.prototype.send=function(b){try{S('xhr',this.__kgu,this.__kgm,b);}catch(e){}return s.apply(this,arguments);};}catch(e){}"
-    "try{document.addEventListener('submit',function(e){try{var f=e.target;var o={};if(window.FormData){var d=new FormData(f);d.forEach(function(v,k){o[k]=String(v).slice(0,5000);});}S('form',location.href,(f.method||'POST'),JSON.stringify(o));}catch(e){}},true);}catch(e){}"
-    "})();";
-}
-
 // Persona screen (points) + scale, read from the same file klaz_persona.m consumes, so the
 // web-context fingerprint (screen/devicePixelRatio) matches the native-spoofed persona and does
 // NOT create a native↔web mismatch. Fallback = real iPhone 11 Pro (375x812@3) if unreadable.
@@ -61,6 +20,10 @@ static int    g_seed_cfg = 0;
 // 12.11 Канвас-seed per акк (wipe пишет seed=<rand> в config.txt). Детерминирует edge-only шум:
 // канвас уникален на акк (анти-склейка) но стабилен внутри акка (не tamper). Дефолт — не-ноль.
 static unsigned long g_seed = 0x5bd1e995UL;
+// 03.12 FP-LOGGER входа (read-only диагностика «что вход реально читает»): по флагу g_fplog
+// (config fplog=1 для SVS / файл tmp/kg_fp_log_on для аппки) оборачивает fingerprint-поверхности
+// и выгружает каждое чтение через WKScriptMessageHandler в tmp/kg_login_fp.log. Значения НЕ меняет.
+static int g_fplog = 0;
 
 // SafariViewService sandbox blocks /var/jb/tmp; it IS entitled to the Safari App Group, so a tiny
 // config file in group.com.apple.safari (written by our root helper per reg) is the runtime channel.
@@ -82,6 +45,7 @@ static void load_persona_screen(void) {
                     else if ([k isEqualToString:@"screen_h"]) { int x = v.intValue; if (x > 0) g_sh = x; }
                     else if ([k isEqualToString:@"scale"])    { double d = v.doubleValue; if (d > 0) g_dpr = d; }
                     else if ([k isEqualToString:@"seed"])     { unsigned long long s = strtoull(v.UTF8String, NULL, 10); if (s) { g_seed = (unsigned long)(s & 0xFFFFFFFFULL); g_seed_cfg = 1; } }
+                    else if ([k isEqualToString:@"fplog"])    { if (v.intValue) g_fplog = 1; }
                 }
             }
         }
@@ -241,8 +205,48 @@ static WKNavigation *klaz_loadHTML(id self, SEL _cmd, NSString *html, NSURL *bas
     return orig_loadHTML(self, _cmd, send, baseURL);
 }
 
+// ── 03.12 FP-LOGGER: нативный приёмник сообщений от логгер-скрипта ──────────────
+@interface KGFPHandler : NSObject <WKScriptMessageHandler>
+@end
+@implementation KGFPHandler
+- (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)ucc;
+    @try {
+        NSString *b = [NSString stringWithFormat:@"%@", message.body];
+        NSString *lp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"kg_login_fp.log"];
+        FILE *f = fopen(lp.UTF8String, "a");
+        if (f) { fprintf(f, "%s\n", b.UTF8String ?: ""); fclose(f); }
+    } @catch (__unused id e) {}
+}
+@end
+static KGFPHandler *g_fph = nil;
+
+// Read-only: оборачивает геттеры/методы, логирует ключ+значение, возвращает ОРИГИНАЛ (не спуф).
+static NSString *buildLoggerJS(void) {
+    return
+    @"(function(){if(window.__kg_fplog)return;window.__kg_fplog=1;"
+     "var H=(window.webkit&&webkit.messageHandlers&&webkit.messageHandlers.kgfp)?webkit.messageHandlers.kgfp:null;if(!H)return;"
+     "var seen={};function R(k,v){try{if(seen[k])return;seen[k]=1;var s=''+v;if(s.length>240)s=s.slice(0,240);H.postMessage(k+' = '+s);}catch(e){}}"
+     "function wg(o,p,key){try{var d=Object.getOwnPropertyDescriptor(o,p);if(!d||!d.get)return;var g=d.get;Object.defineProperty(o,p,{configurable:true,enumerable:d.enumerable,get:function(){var val;try{val=g.call(this);}catch(e){val='<err>';}R(key,val);return val;}});}catch(e){}}"
+     "try{var NP=Navigator.prototype;['userAgent','platform','language','vendor','hardwareConcurrency','deviceMemory','maxTouchPoints','webdriver','appVersion','doNotTrack','pdfViewerEnabled'].forEach(function(p){wg(NP,p,'nav.'+p);});}catch(e){}"
+     "try{R('nav.languages',navigator.languages);}catch(e){}"
+     "try{var SP=Screen.prototype;['width','height','availWidth','availHeight','colorDepth','pixelDepth'].forEach(function(p){wg(SP,p,'screen.'+p);});}catch(e){}"
+     "try{wg(window,'devicePixelRatio','window.dpr');}catch(e){}"
+     "try{var o=Intl.DateTimeFormat().resolvedOptions();R('intl.tz',o.timeZone);R('intl.locale',o.locale);}catch(e){}"
+     "try{R('date.tzoff',new Date().getTimezoneOffset());}catch(e){}"
+     "function hs(s){var h=0,i;for(i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))|0;return(h>>>0).toString(16);}"
+     "try{var HC=HTMLCanvasElement.prototype;if(HC.toDataURL){var _t=HC.toDataURL;HC.toDataURL=function(){var r=_t.apply(this,arguments);try{R('canvas.toDataURL.'+this.width+'x'+this.height,'len='+r.length+' h='+hs(r));}catch(e){}return r;};}}catch(e){}"
+     "try{var CC=CanvasRenderingContext2D.prototype;if(CC.getImageData){var _g=CC.getImageData;CC.getImageData=function(){var r=_g.apply(this,arguments);try{var d=r.data,s=0,i;for(i=0;i<d.length;i+=997)s=(s+d[i])|0;R('canvas.getImageData.'+r.width+'x'+r.height,'sum='+s);}catch(e){}return r;};}}catch(e){}"
+     "try{function gl(P,nm){if(!P||!P.getParameter)return;var _p=P.getParameter;P.getParameter=function(x){var v=_p.apply(this,arguments);try{if(x===37445||x===37446||x===7936||x===7937||x===7938)R('webgl.'+nm+'.'+x,v);}catch(e){}return v;};if(P.getSupportedExtensions){var _e=P.getSupportedExtensions;P.getSupportedExtensions=function(){var v=_e.apply(this,arguments);try{R('webgl.'+nm+'.ext',(v||[]).length);}catch(e){}return v;};}}"
+     "gl(window.WebGLRenderingContext&&WebGLRenderingContext.prototype,'gl1');gl(window.WebGL2RenderingContext&&WebGL2RenderingContext.prototype,'gl2');}catch(e){}"
+     "try{['AudioContext','webkitAudioContext','OfflineAudioContext'].forEach(function(n){if(window[n])R('audio.'+n,'present');});}catch(e){}"
+     "try{R('_fplog','active '+location.href);}catch(e){}"
+    "})();";
+}
+
 static id klaz_init(id self, SEL _cmd, CGRect frame, id config) {
     @try {
+        if (!g_fplog) { @try { if ([[NSFileManager defaultManager] fileExistsAtPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"kg_fp_log_on"]]) g_fplog = 1; } @catch(__unused id e){} }
         // Ленивая сборка JS при первом WKWebView: аппка запущена, хук idfv активен, персона акка
         // выставлена → seed канваса когерентен нативному отпечатку. g_js сбрасывается с перезагрузкой
         // dylib (каждый акк = вайп + релонч = свежий idfv = свежий seed).
@@ -264,19 +268,12 @@ static id klaz_init(id self, SEL _cmd, CGRect frame, id config) {
                 unsigned long s = seed_from_idfv();
                 if (s) g_seed = s;
             }
-            g_js = [buildJS() stringByAppendingString:buildCaptureJS()];
+            g_js = buildJS();
             @try { NSString *lp=[NSTemporaryDirectory() stringByAppendingPathComponent:@"kg_sensor.log"];
                 FILE *f=fopen(lp.UTF8String,"a"); if(f){fprintf(f,"[WEBFP] canvas seed=%lu (из idfv)\n",(unsigned long)g_seed);fclose(f);} } @catch(__unused id x){}
         }
         if (config && [config respondsToSelector:@selector(userContentController)]) {
             id ucc = ((id(*)(id,SEL))objc_msgSend)(config, @selector(userContentController));
-            if (ucc && !g_cap_handler) g_cap_handler = [KGWebCapture new];
-            if (ucc && g_cap_handler) {
-                @try {
-                    ((void(*)(id,SEL,id,id))objc_msgSend)(ucc,
-                        @selector(addScriptMessageHandler:name:), g_cap_handler, @"kgcap");
-                } @catch (__unused id e) {}
-            }
             if (ucc && g_js) {
                 Class WKUserScriptCls = NSClassFromString(@"WKUserScript");
                 id script = [[WKUserScriptCls alloc] initWithSource:g_js
@@ -287,6 +284,23 @@ static id klaz_init(id self, SEL _cmd, CGRect frame, id config) {
                     @try { NSString *lp=[NSTemporaryDirectory() stringByAppendingPathComponent:@"kg_sensor.log"];
                         FILE *f=fopen(lp.UTF8String,"a"); if(f){fprintf(f,"[WEBFP] WKWebView JS-отпечаток инжектнут\n====\n");fclose(f);} } @catch(__unused id x){}
                 }
+                // 03.12 FP-LOGGER входа (по флагу): приёмник + read-only логгер-скрипт
+                if (g_fplog) {
+                    @try {
+                        if (!g_fph) g_fph = [[KGFPHandler alloc] init];
+                        ((void(*)(id,SEL,id))objc_msgSend)(ucc, @selector(removeScriptMessageHandlerForName:), @"kgfp");
+                        ((void(*)(id,SEL,id,id))objc_msgSend)(ucc, @selector(addScriptMessageHandler:name:), g_fph, @"kgfp");
+                        NSString *ljs = buildLoggerJS();
+                        id lscript = [[WKUserScriptCls alloc] initWithSource:ljs
+                                                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                           forMainFrameOnly:NO];
+                        if (lscript) {
+                            ((void(*)(id,SEL,id))objc_msgSend)(ucc, @selector(addUserScript:), lscript);
+                            @try { NSString *lp2=[NSTemporaryDirectory() stringByAppendingPathComponent:@"kg_sensor.log"];
+                                FILE *f2=fopen(lp2.UTF8String,"a"); if(f2){fprintf(f2,"[FPLOG] логгер входа инжектнут (kgfp)\n");fclose(f2);} } @catch(__unused id x){}
+                        }
+                    } @catch (__unused id e) {}
+                }
             }
         }
     } @catch (id e) {}
@@ -296,8 +310,6 @@ static id klaz_init(id self, SEL _cmd, CGRect frame, id config) {
 __attribute__((constructor))
 static void klazwebfp_init(void) {
     @try {
-        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
-        if ([bid isEqualToString:@"com.ebaykleinanzeigen.ebc"]) return; // app: only TMX rekey; 2u handles login WKWebView
         load_persona_screen();
         // g_js собирается ЛЕНИВО в klaz_init (чтобы хук idfv был активен для seed_from_idfv).
         Class cls = NSClassFromString(@"WKWebView");
